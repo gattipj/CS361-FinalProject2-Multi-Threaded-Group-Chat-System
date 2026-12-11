@@ -350,7 +350,7 @@ void *handle_client(void *arg) {
 
             /**** INTER A REQ lock safety ****/
             pthread_mutex_lock (&clientList_lock);
-            int invalid = (client_index != -1 || !is_valid_username (name) || find_username (name) != -1 || find_empty_slot (slot) == -1 || !in_database);
+            int invalid = (client_index != -1 || !is_valid_username (name) || find_username (name) != -1 || find_empty_slot () == -1 || !in_database);
             pthread_mutex_unlock (&clientList_lock);
 
             if (invalid)
