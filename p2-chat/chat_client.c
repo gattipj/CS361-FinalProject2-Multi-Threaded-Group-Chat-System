@@ -62,7 +62,7 @@ int send_msg(int fd, const char *msg, const char *command)
     pthread_mutex_lock(&sendmsg_lock);
     while (totalSent < totalLen)
     {
-        ssize_t n = write (fd, fullmsg + totalSent, MSG_NOSIGNAL);
+        ssize_t n = send (fd, fullmsg + totalSent, totalLen - totalSent, MSG_NOSIGNAL);
         if (n <= 0) {
             pthread_mutex_unlock(&sendmsg_lock);
             free(fullmsg);
@@ -190,7 +190,7 @@ void *heartbeat_monitor(void *arg) {
     struct timespec deadline;
 
     pthread_mutex_lock(&heartbeat_lock);
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += HEARTBEAT_INTERVAL;
     while(keep_running) {
         int restart_condition = pthread_cond_timedwait(&heartbeat_cond, &heartbeat_lock, &deadline);
@@ -201,7 +201,7 @@ void *heartbeat_monitor(void *arg) {
             if (send_msg(client_fd, "", "HEARTBEAT") < 0) {
                 return NULL;
             }
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            clock_gettime(CLOCK_REALTIME, &deadline);
             deadline.tv_sec += HEARTBEAT_INTERVAL;
         }
     }
