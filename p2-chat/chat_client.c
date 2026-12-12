@@ -13,7 +13,7 @@
 // stu.cs.jmu.edu IP address
 #define SERVER_IP "134.126.141.221"
 #define BUFFER_SIZE 4096
-#define HEARTBEAT_INTERVAL 10  // Under 60 second limit
+#define HEARTBEAT_INTERVAL 59  // Under 60 second limit
 #define LEAVE_TIMEOUT 3 // seconds to wait for the server to answer LEAVE and close
 
 // nc -lvC 12345
@@ -203,6 +203,7 @@ void *heartbeat_monitor(void *arg) {
             }
             clock_gettime(CLOCK_REALTIME, &deadline);
             deadline.tv_sec += HEARTBEAT_INTERVAL;
+            printf("[+] Sent heartbeat to server.\n");
         }
     }
     pthread_mutex_unlock(&heartbeat_lock);
