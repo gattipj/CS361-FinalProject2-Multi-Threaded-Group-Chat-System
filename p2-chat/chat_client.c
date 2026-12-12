@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,11 +8,13 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include "hash.h"
 
 // stu.cs.jmu.edu IP address
 #define SERVER_IP "134.126.141.221"
 #define BUFFER_SIZE 1024
 #define HEARTBEAT_INTERVAL 10  // Under 60 second limit
+#define LEAVE_TIMEOUT 3 // seconds to wait for the server to answer LEAVE and close
 
 // nc -lvC 12345
 /*------- STRUCTURES / ENUMS / and LOCKS ---------*/
@@ -35,7 +38,7 @@ usage (void)
     printf ("  WHO - Server gives you the names of the people in the chat.\n");
     printf(" WHISPER <usrname> <msgtxt> - The server sends this message privately to a specific user designated by 'usrname'.\n");
     printf("  HEARTBEAT - for debug purposes only. Manually send the heartbeat command to the server.\n");
-    printf(" ART <rows> <cols> <bytes> - Server verifies the art specefied and sends it to the other chatters.\n");
+    printf(" ART <filename> - Server verifies the art specified and sends it to the other chatters.\n");
 }
 
 // Send message to the server byte by byte
@@ -51,7 +54,7 @@ int send_msg(int fd, const char *msg, const char *command)
         return -1;
     }
 
-    memcpy(fullmsg, command, strlen(command));
+    memcpy(fullmsg, command, cmdLen);
     memcpy(fullmsg + cmdLen, msg, msgLen);
     fullmsg[cmdLen + msgLen] = '\r';
     fullmsg[cmdLen + msgLen + 1] = '\n';
@@ -59,7 +62,7 @@ int send_msg(int fd, const char *msg, const char *command)
     pthread_mutex_lock(&sendmsg_lock);
     while (totalSent < totalLen)
     {
-        ssize_t n = write (fd, fullmsg + totalSent, totalLen - totalSent);
+        ssize_t n = write (fd, fullmsg + totalSent, MSG_NOSIGNAL);
         if (n <= 0) {
             pthread_mutex_unlock(&sendmsg_lock);
             free(fullmsg);
@@ -72,54 +75,145 @@ int send_msg(int fd, const char *msg, const char *command)
     return 0;
 }
 
-// Read lines from the server
+// Read message byte by byte from the server
 int receive_message(int fd, char *buf, size_t len) {
     size_t total = 0;
+    int truncated = 0;
+    char prev = 0;
     char c;
-    while (total < len - 1) {
+
+    if (len < 2) {
+        return -1;
+    }
+
+    while (1) {
         ssize_t n = read(fd, &c, 1);
         if (n < 0) {
+            if (errno == EINTR) continue;
             return -1;
         }
         if (n == 0) {
-            break;
+            buf[0] = '\0';
+            return 0;
         }
-        buf[total++] = c;
-
-        // Check for CRLF terminator
-        if (total >= 2 && buf[total - 2] == '\r' && buf[total - 1] == '\n') {
-            buf[total - 2] = '\0';
-            return (int)total;
+       if (prev == '\r' && c == '\n') {
+            if (!truncated) {
+                total--;
+            }
+            buf[total] = '\0';
+            return (int)total + 2;
         }
+ 
+        if (total < len - 1) {
+            buf[total++] = c;
+        } else {
+            truncated = 1;
+        }
+        prev = c;
     }
-    buf[total] = '\0';
-    return (int)total;
+}
+
+// Register a new client (username and password) to the server
+int register_client(int fd) {
+    char username[64];
+    char secret[64];
+    char payload[BUFFER_SIZE];
+    char buffer[BUFFER_SIZE];
+
+    printf("Enter a username to register to the server (no spaces, under 20 characters): ");
+    fflush(stdout);
+    if (fgets(username, sizeof(username), stdin) == NULL) {
+        return -1;
+    }
+    if (strchr(username, '\n') == NULL) {
+        int ch;
+        while ((ch = getchar()) != '\n' && ch != EOF);
+    }
+    username[strcspn(username, "\r\n")] = '\0';
+
+    if (strlen(username) == 0 || strchr(username, ' ') != NULL) {
+        printf("[-] Username cannot be empty or contain spaces.\n");
+        return 1;
+    }
+
+    printf("Enter a SECRET password (no spaces): ");
+    fflush(stdout);
+    if (fgets(secret, sizeof(secret), stdin) == NULL) {
+        return -1;
+    }
+    if (strchr(secret, '\n') == NULL) {
+        int ch;
+        while ((ch = getchar()) != '\n' && ch != EOF);
+    }
+    secret[strcspn(secret, "\r\n")] = '\0';
+
+    if (strlen(secret) == 0 || strchr(secret, ' ') != NULL) {
+        printf("[-] Secret cannot be empty or contain spaces.\n");
+        return 1;
+    }
+
+    snprintf(payload, sizeof(payload), "%s %s", username, secret);
+
+    printf("[<-] Sending: REGISTER %s <secret>\n", username);
+    if (send_msg(fd, payload, "REGISTER ") < 0) {
+        perror("[-] Failed to send message to the server.");
+        return -1;
+    }
+
+    int n = receive_message(fd, buffer, sizeof(buffer));
+    if (n <= 0) {
+        if (n < 0) {
+            perror("[-] Failed to receive the message.");
+        } else {
+            printf("[*] Server closed the connection.\n");
+        }
+        return -1;
+    }
+
+    printf("[->] Received from server: %s\n", buffer);
+
+    if (strcmp(buffer, "OK") == 0) {
+        printf("[+] Registered '%s' successfully! You can now join the chat.\n", username);
+        return 0;
+    } else if (strcmp(buffer, "BADNAME") == 0) {
+        printf("[-] Username '%s' is already registered or invalid. Try again.\n", username);
+        return 1;
+    } else {
+        printf("[-] Unexpected response from server: %s\n", buffer);
+        return 1;
+    }
 }
 
 // Inactivity (HEARTBEAT) helper function to keep client in the server
 void *heartbeat_monitor(void *arg) {
     int client_fd = *(int *) arg;
+    struct timespec deadline;
 
     pthread_mutex_lock(&heartbeat_lock);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += HEARTBEAT_INTERVAL;
     while(keep_running) {
-        struct timespec ts;
-        ts.tv_sec = time(NULL) + HEARTBEAT_INTERVAL;
-        ts.tv_nsec = 0;
-
-        int rc = pthread_cond_timedwait(&heartbeat_cond, &heartbeat_lock, &ts);
+        int restart_condition = pthread_cond_timedwait(&heartbeat_cond, &heartbeat_lock, &deadline);
         if (!keep_running) {
             break;
         }
-        if (rc == ETIMEDOUT) {
-            pthread_mutex_unlock(&heartbeat_lock);
+        if (restart_condition == ETIMEDOUT) {
             if (send_msg(client_fd, "", "HEARTBEAT") < 0) {
                 return NULL;
             }
-            pthread_mutex_lock(&heartbeat_lock);
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += HEARTBEAT_INTERVAL;
         }
     }
     pthread_mutex_unlock(&heartbeat_lock);
-    return NULL;
+    pthread_exit(NULL);
+}
+
+void stop_heartbeat(void) {
+    pthread_mutex_lock(&heartbeat_lock);
+    keep_running = 0;
+    pthread_cond_signal(&heartbeat_cond);
+    pthread_mutex_unlock(&heartbeat_lock);
 }
 
 // Listens for messages from the server
@@ -132,9 +226,16 @@ void *listener(void *arg) {
         int msgLen = receive_message(client_fd, listbuf, sizeof(listbuf));
         if (msgLen <= 0) {
             if (msgLen < 0) {
-                perror("[-] Failed to read the message.");
+                perror("[-] Failed to receive the message from the server.");
             } else {
                 printf("[*] Server closed the connection.\n");
+            }
+            fflush(stdout);
+            pthread_mutex_lock(&heartbeat_lock);
+            int unexpected = keep_running;
+            pthread_mutex_unlock(&heartbeat_lock);
+            if (unexpected) {
+                exit(1);
             }
             break;
         }
@@ -147,7 +248,7 @@ void *listener(void *arg) {
             char *space = strchr(sender, ' ');
             if (space != NULL) {
                 *space = '\0';
-                printf("[Private from %s]: %s\n", sender, space + 1);
+                printf("[%s whispered to you]: %s\n", sender, space + 1);
             } else {
                 printf("[->] Received from server: %s\n", listbuf);
             }
@@ -162,6 +263,7 @@ void *listener(void *arg) {
 // Helper for handling commands
 int command_handler(int fd, char* token) {
     if (strcmp(token, "LEAVE") == 0) {
+        stop_heartbeat();
         if (send_msg(fd, "", "LEAVE") < 0) {
             perror("[-] Write failed, could not send LEAVE to server");
             return 1;
@@ -172,22 +274,18 @@ int command_handler(int fd, char* token) {
     else if (strcmp(token, "WHISPER") == 0) {
         char *target = strtok(NULL, " ");
         char *msg = strtok(NULL, "");
-
         // Skip any extra spaces between username and message
         if (msg != NULL) {
             while (*msg == ' ') {
                 msg++;
             }
         }
-
         if (target == NULL || msg == NULL || *msg == '\0') {
             usage();
             return 0;
         }
-
         char payload[BUFFER_SIZE];
         snprintf(payload, sizeof(payload), "%s %s", target, msg);
-
         if (send_msg(fd, payload, "WHISPER ") < 0) {
             perror("[-] Write failed, could not send WHISPER to server");
         }
@@ -197,12 +295,12 @@ int command_handler(int fd, char* token) {
     }
     else if (strcmp(token, "WHO") == 0) {
         if (send_msg(fd, "", "WHO") < 0) {
-            perror("[-] Could not send WHO command to the server.\n");
+            perror("[-] Could not send WHO to the server.\n");
         }
     }
     else if (strcmp(token, "HEARTBEAT") == 0) {
         if (send_msg(fd, "", "HEARTBEAT") < 0) {
-            perror("[-] Could not send HEARTBEAT command to the server");
+            perror("[-] Could not send HEARTBEAT to the server");
         }
     }
     else {
@@ -260,6 +358,40 @@ int main(int argc, char *argv[]) {
     }
     printf("[+] Connected successfully.\n");
 
+    // Pre-chat menu: allow user to register before joining
+    char choice[16];
+    while (1) {
+        printf("Choose an option: [1]Register OR [2]Join chat: ");
+        fflush(stdout);
+
+        if (fgets(choice, sizeof(choice), stdin) == NULL) {
+            close(client_fd);
+            return 0;
+        }
+        if (strchr(choice, '\n') == NULL) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF);
+        }
+        choice[strcspn(choice, "\r\n")] = '\0';
+
+        if (strcmp(choice, "1") == 0) {
+            int res = register_client(client_fd);
+            if (res < 0) {
+                close(client_fd);
+                exit(1);
+            }
+            // If registration succeeded (res == 0), continue straight to JOIN;
+            // if BADNAME (res == 1), loop back to the menu so they can retry.
+            if (res == 0) {
+                break;
+            }
+        } else if (strcmp(choice, "2") == 0) {
+            break;
+        } else {
+            printf("[-] Invalid option. Enter 1 or 2 and nothing else.\n");
+        }
+    }
+
     // Loop until User enters Valid USERNAME (JOIN username)
     char username[64];
     while(1) {
@@ -267,9 +399,8 @@ int main(int argc, char *argv[]) {
         fflush(stdout);
 
         if (fgets(username, sizeof(username), stdin) == NULL) {
-            // this is if user hid CTRL + D (EOF)
             close(client_fd);
-            return -1;
+            return 1;
         }
 
         // Flush leftover stdin if user typed more than 63 characters
@@ -286,10 +417,10 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        // Write message to the socket
+        // Send JOIN and the username to the socket
         printf("[<-] Sending: JOIN %s\n", username);
         if (send_msg(client_fd, username, "JOIN ") < 0) {
-            perror("[-] Write failed");
+            perror("[-] Failed to send message to the server.");
             close(client_fd);
             exit(1);
         }
@@ -299,23 +430,69 @@ int main(int argc, char *argv[]) {
         int n = receive_message(client_fd, buffer, sizeof(buffer));
         if (n <= 0) {
             if (n < 0) {
-                perror("[-] Couldn't receive message from server. Try again.\n");
-                continue;
-            } else {
-                perror("[-] Server closed the connection.\n");
+                perror("[-] Couldn't receive message from server.\n");
                 close(client_fd);
                 exit(1);
+            } else {
+                printf("[-] Server closed the connection.\n");
             }
+            close(client_fd);
+            exit(1);
         }
         printf("[->] Received from server: %s\n", buffer);
-
-        buffer[strcspn(buffer, "\r\n")] = '\0';
 
         if (strcmp(buffer, "OK") == 0) {
             printf("[+] Joined chat as '%s'.\n", username);
             break;
         } else if (strcmp(buffer, "BADNAME") == 0) {
-            printf("[-] Username already taken or invalid. Please try again.\n");
+            printf("[-] Username already taken, is invalid, or unregistered. Please try again.\n");
+            continue;
+        } else if (strncmp(buffer, "CHALLENGE ", 10) == 0) {
+            char *challenge = buffer + 10;
+            char secret[64];
+
+            printf("Enter your SECRET password: ");
+            fflush(stdout);
+            if (fgets(secret, sizeof(secret), stdin) == NULL) {
+                close(client_fd);
+                return 1;
+            }
+            if (strchr(secret, '\n') == NULL) {
+                int ch;
+                while ((ch = getchar()) != '\n' && ch != EOF);
+            }
+            secret[strcspn(secret, "\r\n")] = '\0';
+
+            // combine challenge + secret and hash
+            char combined[BUFFER_SIZE];
+            snprintf(combined, sizeof(combined), "%s%s", challenge, secret);
+
+            char hash_hex[65];
+            hash_string(combined, hash_hex);
+
+            printf("[<-] Sending: RESPONSE %s\n", hash_hex);
+            if (send_msg(client_fd, hash_hex, "RESPONSE ") < 0) {
+                perror("[-] Failed to send message to the server.");
+                close(client_fd);
+                exit(1);
+            }
+
+            n = receive_message(client_fd, buffer, sizeof(buffer));
+            if (n <= 0) {
+                printf("[-] Authentication failed, server closed the connection.\n");
+                close(client_fd);
+                exit(1);
+            }
+            printf("[->] Received from server: %s\n", buffer);
+
+            if (strcmp(buffer, "OK") == 0) {
+                printf("[+] Authenticated and joined chat as '%s'.\n", username);
+                break;
+            } else {
+                printf("[-] Authentication failed: %s\n", buffer);
+                close(client_fd);
+                exit(1);
+            }
         } else {
             printf("[-] Unexpected response from server: %s\n", buffer);
         }
@@ -323,16 +500,20 @@ int main(int argc, char *argv[]) {
 
     // Thread that sends a "heartbeat" to the server so the connection doesn't time out
     pthread_t child_heartbeat;
-    if (pthread_create(&child_heartbeat, NULL, heartbeat_monitor, &client_fd) != 0) {
-        perror("[-] pthread_create for the heartbeat_monitor failed.");
+    int err = pthread_create(&child_heartbeat, NULL, heartbeat_monitor, &client_fd);
+    if (err != 0) {
+        fprintf(stderr, "[-] pthread_create for the heartbeat_monitor failed.");
         close(client_fd);
         exit(1);
     }
 
     // Thread used to receive messages from the server
     pthread_t child_receiver;
-    if (pthread_create(&child_receiver, NULL, listener, &client_fd) != 0) {
-        perror("[-] pthread_create for the message_receiver failed.");
+    err = pthread_create(&child_receiver, NULL, listener, &client_fd);
+    if (err != 0) {
+        fprintf(stderr, "[-] pthread_create for the message_receiver failed.");
+        stop_heartbeat();
+        pthread_join(child_heartbeat, NULL);
         close(client_fd);
         exit(1);
     }
@@ -344,6 +525,7 @@ int main(int argc, char *argv[]) {
     while (1) {
         if (fgets(msgtext, sizeof(msgtext), stdin) == NULL)
         {
+            stop_heartbeat();
             send_msg(client_fd, "", "LEAVE");
             break;
         }
@@ -368,39 +550,25 @@ int main(int argc, char *argv[]) {
 
         // Send a regular chat message
         if (send_msg(client_fd, msgtext, "MSG ") < 0) {
-            perror("[-] Couldn't send message to the server");
+            perror("[-] Couldn't send message to the server.");
             break;
         }
     }
 
     // Wait for the receiver thread to print the server's final OK
     // and clean up
-    pthread_mutex_lock(&heartbeat_lock);
-    keep_running = 0;
-    pthread_cond_signal(&heartbeat_cond);
-    pthread_mutex_unlock(&heartbeat_lock);
-
+    stop_heartbeat();
     pthread_join(child_heartbeat, NULL);
-    pthread_join(child_receiver, NULL);
+
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += LEAVE_TIMEOUT;
+    if (pthread_timedjoin_np(child_receiver, NULL, &limit) != 0) {
+        shutdown(client_fd, SHUT_RDWR);
+        pthread_join(child_receiver, NULL);
+    }
+
     close(client_fd);
-    printf("[*] Disconnected from ther server successfully.\n");
+    printf("[*] Disconnected from the server successfully.\n");
     return 0;
-
-    // Write message to the socket
-    // printf("[<-] Sending: %s", message);
-    // if (write(client_fd, message, strlen(message)) < 0) {
-    //     perror("[-] Write failed");
-    //     close(client_fd);
-    //     exit(1);
-    // }
-
-    // // Read the response from the socket
-    // memset(buffer, 0, BUFFER_SIZE);
-    // int n = read(client_fd, buffer, BUFFER_SIZE - 1);
-    // if (n > 0) {
-    //     printf("[->] Received from server: %s", buffer);
-    // }
-
-    // close(client_fd);
-    // return 0;
 }
