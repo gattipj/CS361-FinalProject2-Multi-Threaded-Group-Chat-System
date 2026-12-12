@@ -355,13 +355,13 @@ void send_art(int fd, const char *filename) {
     // pad every line on the right with cols chars
     // send protocol msg: ART rows cols - rows x cols raw art bytes- repeated
     char payload[BUFFER_SIZE];
-    int header_len = snprintf (payload, sizeof (payload), "%d %d", row_count, col_count);
+    int header_len = snprintf (payload, sizeof (payload), "%d %d ", row_count, col_count);
     char *p = payload + header_len;
 
-    for (int i = 0; i < row_count; r++)
+    for (int i = 0; i < row_count; i++)
     {
         size_t len = strlen (max_rc[i]);
-        memcpy (p, max_len[i], len);
+        memcpy (p, max_rc[i], len);
 
         if ((int) len < col_count)
             memset (p + len, ' ', col_count - len);
