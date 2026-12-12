@@ -253,8 +253,31 @@ void *listener(void *arg) {
                 printf("[->] Received from server: %s\n", listbuf);
             }
         } else if (strncmp (listbuf, "ART ", 4) == 0) {
-          // TODO
-          // process ART upon recieving from the server
+            char *p = listbuf + 4;
+            char *space1 = strchr(p, ' ');
+            if (space1 != NULL) {
+                *space1 = '\0';
+                char *sender = p;
+
+                char *after_rows = NULL;
+                char *after_cols = NULL;
+                long rows = strtol(space1 + 1, &after_rows, 10);
+                long cols = 0;
+                
+                if (after_rows != NULL && *after_rows == ' ') {
+                    cols = strtol(after_rows + 1, &after_cols, 10);
+                }
+
+                if (rows > 0 && cols > 0 && after_cols && *after_cols == ' ') {
+                    char *art_bytes = after_cols + 1;
+                    printf("[%s sent ASCII art]\n", sender);
+                    for (long r = 0; r < rows; r++) {
+                        printf("%.*s\n", (int)cols, art_bytes + (r * cols));
+                    }
+                } else {
+                    printf("[->] Received from server: %s\n", listbuf);
+                }
+            }
         } else {
             printf("[->] Received from server: %s\n", listbuf);
         }
