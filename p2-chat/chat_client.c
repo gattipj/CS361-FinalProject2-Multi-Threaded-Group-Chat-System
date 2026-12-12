@@ -12,7 +12,7 @@
 
 // stu.cs.jmu.edu IP address
 #define SERVER_IP "134.126.141.221"
-#define BUFFER_SIZE 1024
+#define BUFFER_SIZE 4096
 #define HEARTBEAT_INTERVAL 10  // Under 60 second limit
 #define LEAVE_TIMEOUT 3 // seconds to wait for the server to answer LEAVE and close
 
@@ -252,12 +252,103 @@ void *listener(void *arg) {
             } else {
                 printf("[->] Received from server: %s\n", listbuf);
             }
+        } else if (strncmp (listbuf, "ART ", 4) == 0) {
+          // TODO
+          // process ART upon recieving from the server
         } else {
             printf("[->] Received from server: %s\n", listbuf);
         }
         fflush(stdout);
     }
     pthread_exit(NULL);
+}
+
+// Reads ASCII-art file to send
+void send_art(int fd, const char *filename) {
+    if (filename == NULL || strlen (filename) == 0 || 
+        strchr (filename, '/') != NULL || strstr (filename,"..") != NULL)
+        {
+            printf("[-] Invalid filename.\n");
+            return;
+        }
+    
+    char filepath[256];
+    snprintf (filepath, sizeof (filepath), "ASCII-art/%s", filename);
+
+    FILE *fp = fopen (filepath, "r");
+    if (fp == NULL) 
+    {
+        printf ("[-] Could not open %s\n", filepath);
+        return;
+    }
+
+    // read file and count rows and col
+    char max_rc[40][102];
+    char linebuf[256];
+    int row_count = 0;
+    int col_count = 0;
+
+    while (fgets (linebuf, sizeof (linebuf), fp) != NULL)
+    {
+        // ignore trailing \r and each line
+        linebuf[strcspn(linebuf, "\r\n")] = '\0';
+        size_t len = strlen (linebuf);
+        
+        // reject if past row/col limit
+        if (row_count >= 40 || len > 100)
+        {
+            printf ("[-] Art exceeds the row/column limit.\n");
+            fclose (fp);
+            return;
+        }
+
+        // reject if byte outside of 0x20-0x7E
+        for (size_t i = 0; i < len; i++)
+        {
+            unsigned char c = (unsigned char) linebuf[i];
+            if (c < 0x20 || c > 0x7E)
+            {
+                printf ("[-] Art contains characters outside 0x20-0x7E limit.\n");
+                fclose (fp);
+                return;
+            }
+        }
+
+        //copy into [][]
+        strcpy (max_rc[row_count], linebuf);
+        if ((int) len > col_count)
+            col_count = (int) len;
+        row_count++;
+    }
+
+    fclose (fp);
+    
+    if (row_count == 0 || col_count == 0)
+    {
+        printf ("[-] File is empty.\n");
+        return;
+    }
+
+    // pad every line on the right with cols chars
+    // send protocol msg: ART rows cols - rows x cols raw art bytes- repeated
+    char payload[BUFFER_SIZE];
+    int header_len = snprintf (payload, sizeof (payload), "%d %d", row_count, col_count);
+    char *p = payload + header_len;
+
+    for (int i = 0; i < row_count; r++)
+    {
+        size_t len = strlen (max_rc[i]);
+        memcpy (p, max_len[i], len);
+
+        if ((int) len < col_count)
+            memset (p + len, ' ', col_count - len);
+
+        p += col_count;
+    }
+    *p = '\0';
+    
+    if (send_msg (fd, payload, "ART ") < 0)
+        perror ("[-] Write failed. Could not send ART to server.\n");
 }
 
 // Helper for handling commands
@@ -291,7 +382,12 @@ int command_handler(int fd, char* token) {
         }
     }
     else if (strcmp(token, "ART") == 0) {
-        
+        char *filename = strtok (NULL, " ");
+        if (filename == NULL) {
+            usage();
+            return 0;
+        }
+        send_art (fd, filename);
     }
     else if (strcmp(token, "WHO") == 0) {
         if (send_msg(fd, "", "WHO") < 0) {
